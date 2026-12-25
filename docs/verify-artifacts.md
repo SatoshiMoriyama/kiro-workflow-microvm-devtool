@@ -204,3 +204,20 @@ kiro-microvm run "次を実行し、標準出力と終了コードをそのま�
 ```
 
 期待: 出力に `AccessDenied`(`explicit deny`)が出て、終了コードが 0 でない。同じコマンドを `--verify` で実行すると取得できる。
+## 受け入れ確認の結果(2026-12-26、AWS_PROFILE=work、ap-northeast-1)
+対象: 統合ブランチ `feature/verify-artifacts`(head `6a39657`)。
+### ① サンプル実行
+- 実行: `kiro-microvm run --verify --json --repo-url https://github.com/SatoshiMoriyama/kiro-workflow-microvm-devtool.git --base-branch feature/verify-artifacts`(PROMPT は「実行例」のとおり、シナリオは `scenarios/verify-sample/scenario.md`)
+- requestId: `req-20261226-060842-27109`、`ok=true`、`exitCode=0`、`verify=true`、`creditsUsed=0.6228`
+- 進捗ログ: `image=kiro-microvm-verify role=...VerifyExecutionRole54EA8EA3-y2HckgVoc8LZ`
+- `promptSha256` は PROMPT の SHA-256(`3259fbf7...ced11`)と一致
+- `artifacts`: `E1.png` `E2.png` `E3.png` `E4.png` `report.json` `report.md` `scenario.md`、`skippedArtifacts` と `failedUploads` は空
+- 画像: 1280x720。日本語は豆腐にならず表示された(E3.png で確認)
+- `report.md`: E1〜E4 それぞれに期待結果の文、観測した事実、スクリーンショット名、実行できなかった理由(なし)が記録されている。合否は書かれていない
+### ② 実装用認証情報でシナリオが読めない
+- `aws iam simulate-principal-policy`(`s3:GetObject`、`scenarios/verify-sample/scenario.md`)
+  - 実装用ロール `KiroMicrovmBase-ExecutionRole605A040B-s2B7B8IkGT1o`: `explicitDeny`
+  - 検証用ロール `KiroMicrovmBase-VerifyExecutionRole54EA8EA3-y2HckgVoc8LZ`: `allowed`
+- 実装用イメージ(`kiro-microvm`、`--verify` なし)の MicroVM で `aws s3 cp s3://<result バケット>/scenarios/verify-sample/scenario.md /tmp/s.md`(requestId `req-20261226-061050-28065`)
+  - 出力: `fatal error: An error occurred (403) when calling the HeadObject operation: Forbidden`、aws の終了コード 1
+  - `cp` は先に HeadObject を送るため、文言は `AccessDenied` ではなく HEAD の 403 になる。取得できていない

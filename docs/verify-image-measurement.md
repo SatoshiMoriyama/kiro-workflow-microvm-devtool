@@ -121,3 +121,12 @@ const { chromium } = require('playwright');
 - スナップショット後の起動(run-microvm)時間への影響。
 - スナップショット復元後の Chromium 起動(`/dev/shm` サイズ、ユーザー名前空間の制約など)。この実測は通常の MicroVM プロセスでの結果。
 - ビルド時の dnf の版は取得時点の最新で、再現時に変わりうる(ライブラリの版は固定していない)。
+## 受け入れ確認での実測(デプロイ後、2026-12-26)
+上の「未確認」のうち、デプロイ後に確かめられたもの。
+- メモリ: 検証用イメージ `kiro-microvm-verify` の `minimumMemoryInMiB` は 2048。サンプル検証(Chromium で E1〜E4 の操作とスクリーンショット 4 枚、`req-20261226-060842-27109`)は `ok=true` で完了し、メモリ不足の兆候はなかった。2048 で足りる(このサンプル規模)
+- イメージのビルド時間: CloudFormation の `KiroMicrovmVerifyImage` が `CREATE_IN_PROGRESS` 20:46:41Z から `CREATE_COMPLETE` 20:50:26Z まで約 3 分 45 秒
+- 起動時間: `requestId` 採番(06:08:42 JST)から hook 開始(`startedAt` 06:08:46 JST)まで約 4 秒。実装用イメージ(`req-20261226-061050-28065`、`startedAt` 06:10:54 JST 付近)との差は分離して測れていない
+- run 全体: 検証用の run は `startedAt` から `finishedAt` まで 109 秒(Kiro の作業を含む)、CLI の所要は 116 秒
+- イメージサイズ: `get-microvm-image` はサイズを返さず(state `CREATED`、version `1.0`)、取得できなかった。参考値として入力 zip は検証用 40.6 KiB、実装用 39.6 KiB(Chromium は zip ではなくビルド時に導入される)
+- スナップショット復元後の Chromium 起動: 実際の run で起動・撮影できた(`--no-sandbox` なし、`headless: true`)
+- 消費クレジット: 検証用 run 0.6228、実装用イメージでの AccessDenied 確認 run 0.0770
