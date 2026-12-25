@@ -1970,5 +1970,218 @@ class TestRunKiroGithubFlowAuthor(unittest.TestCase):
         self.assertEqual(env["GIT_COMMITTER_EMAIL"], _TARO_EMAIL)
 
 
+class TestVerifyMode(unittest.TestCase):
+    """検証モード(KIRO_MICROVM_MODE=verify)。"""
+
+    def test_is_verify_mode(self):
+        self.assertTrue(hs.is_verify_mode({"KIRO_MICROVM_MODE": "verify"}))
+        self.assertFalse(hs.is_verify_mode({}))
+        self.assertFalse(hs.is_verify_mode({"KIRO_MICROVM_MODE": "Verify"}))
+        self.assertFalse(hs.is_verify_mode({"KIRO_MICROVM_MODE": "implement"}))
+        self.assertFalse(hs.is_verify_mode({"KIRO_MICROVM_MODE": ""}))
+        with unittest.mock.patch.dict(os.environ, {"KIRO_MICROVM_MODE": "verify"}):
+            self.assertTrue(hs.is_verify_mode())
+
+    def test_limit_constants(self):
+        self.assertEqual(hs.MAX_SCREENSHOT_BYTES, 5242880)
+        self.assertEqual(hs.MAX_SCREENSHOTS_PER_RUN, 20)
+
+    def _prompt(self):
+        with unittest.mock.patch.object(hs, "read_global_steering_files", return_value=[]):
+            return hs.build_verify_prompt(
+                "https://github.com/o/r.git", "feature/x", "req-1", "手順: トップを開く")
+
+    def test_verify_prompt_content(self):
+        p = self._prompt()
+        self.assertIn("https://github.com/o/r.git", p)
+        self.assertIn("git checkout feature/x", p)
+        self.assertIn("手順: トップを開く", p)
+        self.assertIn("git push` は禁止", p)
+        self.assertNotIn("git checkout -b", p)
+        self.assertNotIn("git push --set-upstream", p)
+        self.assertNotIn("git commit", p)
+        self.assertIn("localhost", p)
+        self.assertIn("Playwright", p)
+        self.assertIn("require('playwright')", p)
+        self.assertIn("aws s3 cp", p)
+        self.assertIn("scenarios/<scenarioId>/", p)
+        self.assertIn("expectations", p)
+        self.assertIn("observed", p)
+        self.assertIn("screenshots", p)
+        self.assertIn("notExecutedReason", p)
+        self.assertIn("合否判定", p)
+        self.assertIn("プロセスを必ず停止", p)
+
+    def test_verify_prompt_differs_from_repo_prompt(self):
+        with unittest.mock.patch.object(hs, "read_global_steering_files", return_value=[]):
+            r = hs.build_repo_prompt("https://github.com/o/r.git", "main", "req-1", "x")
+        self.assertIn("git push --set-upstream", r)
+
+    def test_verify_prompt_includes_steering_fallback(self):
+        files = [("00-global.md", "# rule")]
+        with unittest.mock.patch.object(hs, "read_global_steering_files", return_value=files):
+            p = hs.build_verify_prompt("https://github.com/o/r.git", "main", "r", "x")
+        self.assertIn(".kiro/steering", p)
+        self.assertIn("00-global.md", p)
+
+
+class TestLimitScreenshots(unittest.TestCase):
+    def test_size_over_skipped_and_boundary_kept(self):
+        kept, skipped = hs.limit_screenshots(
+            [("a.png", 100), ("b.png", 101), ("c.png", 99)], max_bytes=100, max_count=10)
+        self.assertEqual(kept, ["a.png", "c.png"])
+        self.assertEqual(skipped, ["b.png"])
+
+    def test_count_over_skipped_in_name_order(self):
+        entries = [("c.png", 1), ("a.png", 1), ("b.png", 1), ("d.png", 1)]
+        kept, skipped = hs.limit_screenshots(entries, max_bytes=10, max_count=2)
+        self.assertEqual(kept, ["a.png", "b.png"])
+        self.assertEqual(skipped, ["c.png", "d.png"])
+
+    def test_count_boundary_exact(self):
+        entries = [("a.png", 1), ("b.png", 1)]
+        kept, skipped = hs.limit_screenshots(entries, max_bytes=10, max_count=2)
+        self.assertEqual((kept, skipped), (["a.png", "b.png"], []))
+
+    def test_oversized_not_counted_toward_count(self):
+        entries = [("a.png", 99), ("b.png", 1), ("c.png", 1)]
+        kept, skipped = hs.limit_screenshots(entries, max_bytes=10, max_count=2)
+        self.assertEqual(kept, ["b.png", "c.png"])
+        self.assertEqual(skipped, ["a.png"])
+
+    def test_non_target_extensions_untouched(self):
+        entries = [("big.txt", 10**9), ("r.json", 10**9), ("a.png", 1), ("b.png", 1)]
+        kept, skipped = hs.limit_screenshots(entries, max_bytes=10, max_count=1)
+        self.assertEqual(kept, ["a.png", "big.txt", "r.json"])
+        self.assertEqual(skipped, ["b.png"])
+
+    def test_all_target_extensions(self):
+        for ext in (".png", ".jpg", ".jpeg", ".webp", ".PNG"):
+            _, skipped = hs.limit_screenshots([("x" + ext, 11)], max_bytes=10, max_count=5)
+            self.assertEqual(skipped, ["x" + ext])
+
+    def test_defaults_use_constants(self):
+        _, skipped = hs.limit_screenshots([("a.png", hs.MAX_SCREENSHOT_BYTES + 1)])
+        self.assertEqual(skipped, ["a.png"])
+        many = [(f"s{i:03d}.png", 1) for i in range(hs.MAX_SCREENSHOTS_PER_RUN + 1)]
+        kept, skipped = hs.limit_screenshots(many)
+        self.assertEqual(len(kept), hs.MAX_SCREENSHOTS_PER_RUN)
+        self.assertEqual(skipped, [f"s{hs.MAX_SCREENSHOTS_PER_RUN:03d}.png"])
+
+
+class TestVerifyModeRun(unittest.TestCase):
+    """run_kiro_and_upload の検証モード統合。"""
+
+    def setUp(self):
+        self._workdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._workdir.cleanup)
+        self._req = os.path.basename(self._workdir.name)
+        self._env = {
+            "RESULT_BUCKET": "bkt",
+            "KIRO_API_KEY_SECRET_ARN": "arn:kiro",
+            "GITHUB_TOKEN_SECRET_ARN": "arn:gh",
+        }
+        p = unittest.mock.patch.object(
+            hs, "WORKDIR_BASE", os.path.dirname(self._workdir.name))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _fetch(self, arn):
+        return ("ghp_pat999", None) if arn == "arn:gh" else ("ksk_live", None)
+
+    def _run(self, mode, files, repo_url="https://github.com/o/r.git",
+             rejected=False):
+        env = dict(self._env)
+        if mode:
+            env["KIRO_MICROVM_MODE"] = mode
+
+        def fake_run(cmd, *a, **kw):
+            wd = kw["cwd"]
+            for name, data in files.items():
+                with open(os.path.join(wd, name), "wb") as fh:
+                    fh.write(data)
+            proc = unittest.mock.Mock()
+            proc.returncode = 0
+            proc.stdout = b"done"
+            return proc
+
+        put_file = unittest.mock.Mock(return_value=(True, "ok"))
+        run = unittest.mock.Mock(side_effect=fake_run)
+        with unittest.mock.patch.dict(os.environ, env, clear=False), \
+                unittest.mock.patch.object(hs, "_fetch_secret", side_effect=self._fetch), \
+                unittest.mock.patch.object(hs.subprocess, "run", run), \
+                unittest.mock.patch.object(hs, "_s3_put_bytes", return_value=(True, "ok")), \
+                unittest.mock.patch.object(hs, "_s3_put_file", put_file):
+            if mode is None:
+                os.environ.pop("KIRO_MICROVM_MODE", None)
+            ok, status = hs.run_kiro_and_upload(
+                f"{self._req}/runs/", self._req, "検証", repo_url=repo_url,
+                repo_url_rejected=rejected)
+        return ok, status, run, put_file
+
+    def test_verify_without_repo_url_fails_closed(self):
+        ok, status, run, _ = self._run("verify", {}, repo_url=None)
+        self.assertFalse(run.called)
+        self.assertFalse(ok)
+        self.assertFalse(status["ok"])
+        self.assertIn("repoUrl-missing", status["failedUploads"])
+
+    def test_verify_with_rejected_repo_url_fails_closed(self):
+        ok, status, run, _ = self._run("verify", {}, repo_url=None, rejected=True)
+        self.assertFalse(run.called)
+        self.assertFalse(ok)
+        self.assertIn("repoUrl-rejected", status["failedUploads"])
+
+    def test_verify_uses_verify_prompt(self):
+        reports = {"report.json": b"{}", "report.md": b"x"}
+        ok, status, run, _ = self._run("verify", reports)
+        self.assertTrue(ok)
+        prompt = run.call_args[0][0][-1]
+        self.assertIn("git push` は禁止", prompt)
+        self.assertNotIn("git push --set-upstream", prompt)
+
+    def test_verify_skips_oversized_and_excess_screenshots(self):
+        files = {"report.json": b"{}", "report.md": b"x",
+                 "big.png": b"0" * (hs.MAX_SCREENSHOT_BYTES + 1),
+                 "ok.png": b"0" * hs.MAX_SCREENSHOT_BYTES}
+        ok, status, _, put_file = self._run("verify", files)
+        self.assertIn("big.png", status["skippedArtifacts"])
+        self.assertIn("ok.png", status["artifacts"])
+        keys = [c[0][1] for c in put_file.call_args_list]
+        self.assertFalse(any(k.endswith("big.png") for k in keys))
+        self.assertTrue(ok)
+
+    def test_verify_excess_count_skipped(self):
+        files = {"report.json": b"{}", "report.md": b"x"}
+        n = hs.MAX_SCREENSHOTS_PER_RUN + 2
+        for i in range(n):
+            files[f"s{i:03d}.png"] = b"1"
+        _, status, _, _ = self._run("verify", files)
+        self.assertEqual(
+            status["skippedArtifacts"],
+            [f"s{i:03d}.png" for i in range(hs.MAX_SCREENSHOTS_PER_RUN, n)])
+
+    def test_verify_secret_check_still_applies(self):
+        files = {"report.json": b"{}", "report.md": b"x", "a.png": b"ghp_pat999"}
+        _, status, _, _ = self._run("verify", files)
+        self.assertIn("a.png", status["skippedArtifacts"])
+
+    def test_implementation_mode_not_limited(self):
+        files = {"report.json": b"{}", "report.md": b"x",
+                 "big.png": b"0" * (hs.MAX_SCREENSHOT_BYTES + 1)}
+        for i in range(hs.MAX_SCREENSHOTS_PER_RUN + 2):
+            files[f"s{i:03d}.png"] = b"1"
+        ok, status, run, _ = self._run(None, files)
+        self.assertTrue(ok)
+        self.assertEqual(status["skippedArtifacts"], [])
+        self.assertIn("big.png", status["artifacts"])
+        self.assertIn("git push --set-upstream", run.call_args[0][0][-1])
+
+    def test_implementation_mode_without_repo_url_unchanged(self):
+        ok, status, run, _ = self._run(None, {}, repo_url=None)
+        self.assertTrue(run.called)
+        self.assertTrue(ok)
+
+
 if __name__ == "__main__":
     unittest.main()
