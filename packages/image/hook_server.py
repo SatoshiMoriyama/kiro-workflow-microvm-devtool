@@ -150,6 +150,53 @@ def mask_secret(text, api_key):
     return mask_secrets(text, [api_key])
 
 
+# 検証モード(環境変数 KIRO_MICROVM_MODE=verify)。値は "verify" のみ有効。
+VERIFY_MODE_ENV = "KIRO_MICROVM_MODE"
+VERIFY_MODE_VALUE = "verify"
+
+# 検証モードのスクリーンショット上限(docs/verify-image-measurement.md「決定した上限」)。
+MAX_SCREENSHOT_BYTES = 5242880  # 1 枚あたり 5 MiB
+MAX_SCREENSHOTS_PER_RUN = 20
+SCREENSHOT_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp")
+
+
+def is_verify_mode(environ=None):
+    """KIRO_MICROVM_MODE が厳密に "verify" のときだけ True(未設定・他の値は実装モード)。"""
+    env = os.environ if environ is None else environ
+    return env.get(VERIFY_MODE_ENV) == VERIFY_MODE_VALUE
+
+
+def is_screenshot_name(name):
+    """対象拡張子(.png/.jpg/.jpeg/.webp、大文字小文字を区別しない)なら True。"""
+    return str(name).lower().endswith(SCREENSHOT_EXTENSIONS)
+
+
+def limit_screenshots(entries, max_bytes=None, max_count=None):
+    """スクリーンショットの上限処理(純関数)。
+
+    entries: (name, size_bytes) のリスト。対象拡張子以外は判定対象外(常に kept 側)。
+    戻り: (kept_names, skipped_names)。いずれも名前昇順。
+      - size > max_bytes のファイルは skipped(枚数には数えない)。
+      - 残りをファイル名昇順に数え、max_count を超えた分を skipped。
+      - 境界値ちょうど(size == max_bytes、count == max_count)は kept。
+    """
+    max_bytes = MAX_SCREENSHOT_BYTES if max_bytes is None else max_bytes
+    max_count = MAX_SCREENSHOTS_PER_RUN if max_count is None else max_count
+    kept, skipped = [], []
+    images = []
+    for name, size in entries:
+        if not is_screenshot_name(name):
+            kept.append(name)
+        elif size > max_bytes:
+            skipped.append(name)
+        else:
+            images.append(name)
+    images.sort()
+    kept.extend(images[:max_count])
+    skipped.extend(images[max_count:])
+    return sorted(kept), sorted(skipped)
+
+
 def select_artifacts(workdir):
     """workdir 直下(非再帰)の通常ファイル名のみを昇順で返す。
 
@@ -722,6 +769,74 @@ def build_repo_prompt(repo_url, base_branch, request_id, user_prompt):
     )
 
 
+def build_verify_prompt(repo_url, base_branch, request_id, user_prompt):
+    """検証モード用の実行プロンプトを組み立てる(build_repo_prompt とは別)。
+
+    clone して base_branch(= 検証対象ブランチ)をチェックアウトし、ユーザー PROMPT の
+    検証手順に従って対象アプリを localhost で起動、Playwright で操作して期待結果ごとに
+    観測事実とスクリーンショットを残す。ブランチ作成・commit・push は行わない。
+    合否判定は書かない。認証情報はプロンプトに書かない。
+    """
+    base_branch = _BRANCH_SAFE_PATTERN.sub("-", str(base_branch)).strip("-/") \
+        or DEFAULT_BASE_BRANCH
+    steering_step = build_steering_fallback_instructions(read_global_steering_files())
+    return (
+        "あなたはアプリの動作を検証する検証エージェントです。"
+        "以下の手順を順番に実行してください。コードの修正は行いません。\n"
+        "\n"
+        "## 前提\n"
+        f"- 対象リポジトリ: {repo_url}\n"
+        f"- 検証対象ブランチ: {base_branch}\n"
+        f"- リクエスト ID: {request_id}\n"
+        "- Git 認証は GIT_ASKPASS 経由で自動的に通ります(読み取り専用)。"
+        "認証情報(トークン等)を自分で入力・表示・URL への埋め込みをしてはいけません。\n"
+        "- ブランチ作成・commit・push は行わない。**`git push` は禁止**です。\n"
+        "\n"
+        "## 手順\n"
+        f"1. カレントディレクトリに `git clone {repo_url}` でリポジトリを clone し、"
+        "clone したディレクトリに移動する。\n"
+        f"{steering_step}"
+        f"2. `git checkout {base_branch}` で検証対象ブランチをチェックアウトする。"
+        "新しいブランチは作らない。\n"
+        "3. 次の検証手順と期待結果を確認する"
+        "(S3 の `scenarios/<scenarioId>/` を読むよう指示されている場合は "
+        "`aws s3 cp` で取得して読む):\n"
+        f"   {user_prompt}\n"
+        "4. 対象アプリを localhost(127.0.0.1)で起動する。起動はバックグラウンドで行い、"
+        "起動した全プロセスの PID を控える。起動できない場合はその理由を記録する。\n"
+        "5. Playwright で検証手順を操作する。`require('playwright')` で読み込める"
+        "(`NODE_PATH` 設定済み、`npm install` 不要)。"
+        "`chromium.launch({ headless: true })` で起動し、"
+        "viewport は 1280x720 を使う。例:\n"
+        "   ```js\n"
+        "   const { chromium } = require('playwright');\n"
+        "   (async () => {\n"
+        "     const browser = await chromium.launch({ headless: true });\n"
+        "     const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });\n"
+        "     await page.goto('http://127.0.0.1:<port>/');\n"
+        "     await page.screenshot({ path: '<workdir 直下>/expected-1.png' });\n"
+        "     await browser.close();\n"
+        "   })();\n"
+        "   ```\n"
+        "6. 期待結果ごとに、実際に観測した事実とスクリーンショット(PNG)を残す。"
+        "スクリーンショットは作業開始時のカレントディレクトリ(workdir 直下。"
+        "clone 先の中ではない)に保存し、ファイル名に期待結果の識別子を含める"
+        "(例: `expected-1.png`)。1 枚は 5 MiB 以下、全体で 20 枚以下に収める。"
+        "実行できなかった手順は、その理由を記録する。\n"
+        "7. 起動したアプリのプロセスを必ず停止する(失敗・中断時も)。\n"
+        "8. 検証報告を 2 ファイル、作業開始時のカレントディレクトリ(clone 先の親)に出力する:\n"
+        "   - `report.json`(機械可読): キー `summary`(文字列), `limitations`(配列) に加え、"
+        "キー `expectations`(配列)を含む JSON。`expectations` の各要素は "
+        "`expected`(期待結果の文), `observed`(実際に観測した事実), "
+        "`screenshots`(対応するスクリーンショットのファイル名の配列), "
+        "`notExecutedReason`(実行できなかった場合の理由。実行できたら null) を持つ。\n"
+        "   - `report.md`(PR コメントに貼れる Markdown): 「何をしたか」「期待結果ごとの記録」"
+        "「制限事項」の 3 節で構成し、期待結果ごとに上記 4 項目を書く。\n"
+        "   どちらも日本語で書く。**合否判定(合格・不合格・OK・NG など)は書かない**。"
+        "観測した事実のみを書く。\n"
+    )
+
+
 # --------------------------------------------------------------------------
 # AWS / kiro-cli 連携
 # --------------------------------------------------------------------------
@@ -925,6 +1040,15 @@ def run_kiro_and_upload(prefix, request_id, prompt, repo_url=None,
         )
         return False, status
 
+    # ①'-verify 検証モードでは repoUrl 必須。無ければ Kiro を実行せず fail-closed。
+    verify_mode = is_verify_mode()
+    if verify_mode and repo_url is None:
+        log("verify mode requires repoUrl; aborting (fail-closed)")
+        status, _ = finalize(
+            secret_values, None, False, [], [], ["repoUrl-missing"]
+        )
+        return False, status
+
     # ①'' promptKey 指定時は S3 から本文を取得して prompt とする(GitHub issue #3)。
     # runHookPayload は 4096 バイト上限で、日本語プロンプトは JSON 中で約 3 倍に膨らむ。
     # そこで prompt 本文は <requestId>/inputs/prompt.md に置き、ここで取得する。
@@ -997,7 +1121,12 @@ def run_kiro_and_upload(prefix, request_id, prompt, repo_url=None,
         try:
             setup_git_credentials(git_home, github_token_arn)
             env.update(build_git_env(git_home))
-            run_prompt = build_repo_prompt(repo_url, base_branch, request_id, prompt)
+            if verify_mode:
+                run_prompt = build_verify_prompt(
+                    repo_url, base_branch, request_id, prompt)
+            else:
+                run_prompt = build_repo_prompt(
+                    repo_url, base_branch, request_id, prompt)
         except Exception as exc:  # noqa: BLE001
             log("git credential setup failed; aborting git flow: "
                 f"{mask_secrets(str(exc), secret_values)}")
@@ -1075,7 +1204,18 @@ def run_kiro_and_upload(prefix, request_id, prompt, repo_url=None,
     artifacts = []
     skipped = []
     redacted_name_count = 0
-    for name in select_artifacts(workdir):
+    candidates = select_artifacts(workdir)
+    # 検証モードのみ: 画像成果物にサイズ・枚数上限を適用(超過分は put せず skipped)。
+    over_limit = set()
+    if verify_mode:
+        sizes = []
+        for n in candidates:
+            try:
+                sizes.append((n, os.path.getsize(os.path.join(workdir, n))))
+            except OSError:
+                sizes.append((n, 0))
+        over_limit = set(limit_screenshots(sizes)[1])
+    for name in candidates:
         full = os.path.join(workdir, name)
         # 名前にキーが埋め込まれている場合、元名は S3 key・status・ログ・応答の
         # どこにも出さない。put もせず、固定の安全表記で skipped に記録する。
@@ -1088,6 +1228,10 @@ def run_kiro_and_upload(prefix, request_id, prompt, repo_url=None,
         if contains_secret(full, secret_values):
             skipped.append(name)
             log(f"artifact skipped (secret detected): {name}")
+            continue
+        if name in over_limit:
+            skipped.append(name)
+            log(f"artifact skipped (screenshot limit exceeded): {name}")
             continue
         put_ok, detail = _s3_put_file(bucket, f"{prefix}{name}", full)
         if put_ok:
