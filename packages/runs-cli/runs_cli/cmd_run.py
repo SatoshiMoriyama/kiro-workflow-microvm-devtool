@@ -34,6 +34,8 @@ POLL_INTERVAL_SECONDS = 5
 POLL_MAX_ATTEMPTS = 372
 MAX_DURATION_SECONDS = 1800
 
+_ROLE_ARN_RE = re.compile(r"^arn:aws[a-z-]*:iam::[0-9]{12}:role/\S+$")
+
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
@@ -87,6 +89,15 @@ def validate_request_id(request_id: str) -> str:
             "(the branch name kiro/<requestId> would change or be invalid)."
         )
     return request_id
+
+
+def validate_role_arn(arn: str) -> str:
+    if not _ROLE_ARN_RE.fullmatch(arn):
+        raise RunError(
+            f"Invalid execution role ARN '{arn}'. "
+            "Expected arn:aws:iam::<12-digit account>:role/<name>."
+        )
+    return arn
 
 
 def build_payload(
@@ -159,21 +170,38 @@ def _unset(value: str) -> bool:
     return not value or value == "None"
 
 
-def execute(cfg, prompt, repo_url, base_branch, request_id, as_json) -> int:
+def execute(cfg, prompt, repo_url, base_branch, request_id, as_json,
+            verify=False, role_arn_override="", image_name=None) -> int:
     profile = cfg.require_profile()
     aws = Aws(profile, cfg.aws_region)
 
     bucket = _stack_output(aws, cfg.stack_name, "ResultBucketName")
-    role_arn = _stack_output(aws, cfg.stack_name, "ExecutionRoleArn")
+    image_name = image_name or cfg.image_name
+    # Role precedence: --execution-role-arn > --verify > default. An explicit
+    # ARN skips the stack lookup.
+    if role_arn_override:
+        role_arn = role_arn_override
+    elif verify:
+        role_arn = _stack_output(aws, cfg.stack_name, "VerifyExecutionRoleArn")
+        if _unset(role_arn):
+            raise RunError(
+                "VerifyExecutionRoleArn could not be resolved from stack "
+                f"'{cfg.stack_name}' (has cdk deploy been run?)"
+            )
+    else:
+        role_arn = _stack_output(aws, cfg.stack_name, "ExecutionRoleArn")
     image_arn = aws.text(
         "lambda-microvms", "list-microvm-images",
-        "--query", f"items[?name=='{cfg.image_name}'].imageArn | [0]",
+        "--query", f"items[?name=='{image_name}'].imageArn | [0]",
         "--output", "text",
     )
     if _unset(bucket):
         raise RunError("ResultBucketName could not be resolved (has cdk deploy been run?)")
     if _unset(image_arn):
-        raise RunError(f"Image '{cfg.image_name}' not found (has the image build finished?)")
+        raise RunError(f"Image '{image_name}' not found (has the image build finished?)")
+
+    if verify:
+        log(f"verify: image={image_name} role={role_arn}")
 
     prefix = f"{request_id}/runs/"
     prompt_key = f"{request_id}/inputs/prompt.md"
@@ -277,13 +305,16 @@ def execute(cfg, prompt, repo_url, base_branch, request_id, as_json) -> int:
                 log(f"report: {os.path.join(local_dir, name)} found")
 
         if as_json:
-            print(json.dumps({
+            result = {
                 "requestId": request_id,
                 "resultsDir": local_dir,
                 "ok": ok is True,
                 "exitCode": exit_code,
                 "microvmId": microvm_id,
-            }, ensure_ascii=False))
+            }
+            if verify:
+                result["verify"] = True
+            print(json.dumps(result, ensure_ascii=False))
         else:
             print(f"Results: {local_dir}")
         return 0
@@ -322,6 +353,12 @@ def run(args) -> int:
     repo_url = args.repo_url or env.get("REPO_URL") or ""
     base_branch = args.base_branch or env.get("BASE_BRANCH") or DEFAULT_BASE_BRANCH
     request_id = args.request_id or env.get("REQUEST_ID") or generate_request_id()
+    role_arn_override = (
+        getattr(args, "execution_role_arn", None) or env.get("EXECUTION_ROLE_ARN") or ""
+    )
+    verify = bool(getattr(args, "verify", False))
+    # An explicit --image-name beats the verify image name.
+    image_name = args.image_name or (cfg.verify_image_name if verify else cfg.image_name)
 
     def on_term(signum, frame):
         raise _Terminated()
@@ -330,7 +367,11 @@ def run(args) -> int:
     try:
         cfg.require_profile()
         validate_request_id(request_id)
-        return execute(cfg, prompt, repo_url, base_branch, request_id, args.json)
+        if role_arn_override:
+            validate_role_arn(role_arn_override)
+        return execute(cfg, prompt, repo_url, base_branch, request_id, args.json,
+                       verify=verify, role_arn_override=role_arn_override,
+                       image_name=image_name)
     except (config_mod.ConfigError, RunError) as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 1
