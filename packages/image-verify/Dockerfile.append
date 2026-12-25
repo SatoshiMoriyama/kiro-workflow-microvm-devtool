@@ -1,0 +1,38 @@
+
+# ---- 検証用追記レイヤ(Issue #24) ----
+# このファイルは FROM を持たない。package-image.sh が IMAGE_VARIANT=verify のとき
+# packages/image/Dockerfile の末尾に連結して使う(実装用イメージは変えない)。
+# 実測結果と使い方は docs/verify-image-measurement.md を参照。
+
+# Chromium の実行に要る共有ライブラリと日本語表示用フォント。
+# 選定理由:
+# - ライブラリ: playwright install --with-deps は apt 前提で AL2023 では使えないため dnf で入れる。
+#   AL2023 aarch64 で chrome-headless-shell を ldd し、不足ゼロで起動できた構成に絞っている。
+# - フォント: 日本語ページのスクリーンショットが豆腐にならないよう Noto Sans CJK JP を入れる
+#   (AL2023 公式リポジトリの google-noto-sans-cjk-jp-fonts)。dejavu は欧文の代替用。
+# 既存の dnf 層とは別 RUN にして、キャッシュと失敗切り分けを保つ。
+RUN dnf install -y \
+      nss nspr atk at-spi2-atk cups-libs libdrm libxkbcommon \
+      libXcomposite libXdamage libXfixes libXrandr mesa-libgbm alsa-lib \
+      pango cairo libX11 libxcb fontconfig \
+      google-noto-sans-cjk-jp-fonts dejavu-sans-fonts \
+    && dnf clean all
+
+# Playwright 本体(npm -g で版固定)と Chromium。
+# 選定理由:
+# - ブラウザの置き場を PLAYWRIGHT_BROWSERS_PATH=/opt/playwright に固定する。既定は $HOME/.cache 配下で、
+#   GitHub フローでは HOME を run ごとに差し替えるため、HOME 依存だとブラウザが見つからなくなる。
+# - --only-shell で chrome-headless-shell のみ入れる(headless 実行ではこれが使われる)。
+#   フル Chromium(約 417MB)を省き、/opt/playwright は約 292MB に収まる(実測)。
+# - NODE_PATH で npm -g の導入先(AL2023 の nodejs22 は /usr/lib/nodejs22/lib/node_modules)を指し、
+#   どの cwd からでも require('playwright') できるようにする。
+# 別 RUN にして、dnf 層のキャッシュと失敗切り分けを保つ。
+ARG PLAYWRIGHT_VERSION=1.66.1
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
+ENV NODE_PATH=/usr/lib/nodejs22/lib/node_modules
+RUN npm install -g "playwright@${PLAYWRIGHT_VERSION}" \
+    && npx --no-install playwright install --only-shell chromium \
+    && npm cache clean --force
+
+# 検証モードであることをイメージ側で示す(実装用イメージには付かない)。
+ENV KIRO_MICROVM_MODE=verify
