@@ -57,6 +57,21 @@ class TestResolve(unittest.TestCase):
         self.assertTrue(cfg.results_dir.endswith(
             os.path.join("kiro-microvm", "results")))
 
+    def test_verify_image_name_default_and_precedence(self):
+        cfg = config.resolve({}, env={}, config_path=self.path)
+        self.assertEqual(cfg.verify_image_name, "kiro-microvm-verify")
+        self.assertIn("MICROVM_VERIFY_IMAGE_NAME", config.KEYS)
+        self._write("MICROVM_VERIFY_IMAGE_NAME=file-v\n")
+        cfg = config.resolve({}, env={}, config_path=self.path)
+        self.assertEqual(cfg.verify_image_name, "file-v")
+        env = {"MICROVM_VERIFY_IMAGE_NAME": "env-v"}
+        cfg = config.resolve({}, env=env, config_path=self.path)
+        self.assertEqual(cfg.verify_image_name, "env-v")
+        cfg = config.resolve({"MICROVM_VERIFY_IMAGE_NAME": "cli-v"}, env=env,
+                             config_path=self.path)
+        self.assertEqual(cfg.verify_image_name, "cli-v")
+        self.assertEqual(cfg.image_name, "kiro-microvm")
+
     def test_precedence_cli_env_file(self):
         self._write("AWS_PROFILE=file\nAWS_REGION=file-region\nSTACK_NAME=file-stack\n")
         env = {"AWS_PROFILE": "env", "AWS_REGION": "env-region"}

@@ -798,6 +798,13 @@ class TestMainDispatch(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("req-main-1", out)
 
+    def test_run_help_lists_verify_options(self):
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf), self.assertRaises(SystemExit):
+            self.main(["run", "--help"])
+        self.assertIn("--verify", buf.getvalue())
+        self.assertIn("--execution-role-arn", buf.getvalue())
+
     def test_stats_dispatch_exit_zero(self):
         code, out = self._run_main(
             ["stats", "--results-dir", self.results_dir, "--json"]
