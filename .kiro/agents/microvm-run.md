@@ -50,6 +50,14 @@ The MicroVM contains Node and pnpm. Following the task PROMPT, have the verifica
 - Only for `cdk synth`: if the reason it does not pass is recorded in `report.md`, do not treat it as a failure.
 - Lint: if the task PROMPT requests lint, check the lint result in `report.md` and copy it into the final message. If `report.md` records a finding that needs a decision (pending decision), or lint was requested but no result is recorded, report the facts with `send_message` (severity `"warning"`) and pause. Do not decide on your own and do not push ahead.
 
+## Verification runs
+
+- Use the verification launch (`kiro-microvm run --verify ...`) only when the task PROMPT or the step instruction explicitly asks for verification (opt-in). Without that, do only the usual implementation launch.
+- A verification run does not push, so the `git diff ... origin/kiro/<requestId>` cross-check and the pushedCommit check do not apply. The `promptSha256` cross-check is still done.
+- Read the result of a verification run from `resultsDir`: the record per expected result in `report.md` / `report.json`, the list of screenshots, and `skippedArtifacts` in `status.json` (those over the limit). Do not judge pass or fail.
+- Put the facts in the Final message: the record per expected result, the list of images, and `skippedArtifacts`.
+- If a verification run fails (`ok=false`, or the image / role for `verify` cannot be resolved), follow "On failure" and pause.
+
 ## On failure
 
 - For `ok=false` / a failed push / no `status.json` / not run (SSO expired, etc.), report the facts with `send_message` (severity `"warning"`) and pause.
