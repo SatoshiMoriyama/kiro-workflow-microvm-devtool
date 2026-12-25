@@ -26,6 +26,8 @@ export class BaseStack extends cdk.Stack {
   readonly logGroup: logs.LogGroup;
   readonly apiKeySecret: secretsmanager.Secret;
   readonly githubTokenSecret: secretsmanager.Secret;
+  readonly githubTokenReadonlySecret: secretsmanager.Secret;
+  readonly verifyExecutionRole: iam.Role;
   readonly artifactKey = "code/app.zip";
 
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
@@ -96,6 +98,19 @@ export class BaseStack extends cdk.Stack {
       removalPolicy: cdk.RemovalPolicy.DESTROY,
     });
 
+    // 検証用イメージ向けの読み取り専用 PAT の器。書き込み用 PAT とは別 Secret。
+    // 実トークンは IaC/git に載せず、後から put-secret-value で投入する。
+    this.githubTokenReadonlySecret = new secretsmanager.Secret(
+      this,
+      "GithubTokenReadonlySecret",
+      {
+        secretName: "kiro-microvm/github-token-readonly",
+        description:
+          "GitHub PAT(読み取り専用。検証用。値は put-secret-value で後から投入)",
+        removalPolicy: cdk.RemovalPolicy.DESTROY,
+      },
+    );
+
     this.executionRole = new iam.Role(this, "ExecutionRole", {
       assumedBy: new iam.ServicePrincipal("lambda.amazonaws.com"),
       description: "MicroVM execution role: PutObject to result, read API key secret",
@@ -125,6 +140,50 @@ export class BaseStack extends cdk.Stack {
     this.apiKeySecret.grantRead(this.executionRole);
     // GitHub PAT も同じ短命 credential で取得できるようにする(GIT_ASKPASS 経由)。
     this.githubTokenSecret.grantRead(this.executionRole);
+    // 検証シナリオ(scenarios/*)は実装用ロールから読めないようにする(明示 Deny)。
+    this.executionRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: "DenyScenarioRead",
+        effect: iam.Effect.DENY,
+        actions: ["s3:GetObject"],
+        resources: [`${this.resultBucket.bucketArn}/scenarios/*`],
+      }),
+    );
+
+    // 検証用実行ロール。実装用と同じ最小権限 + scenarios/* の読み取り。
+    // GitHub は読み取り専用 PAT のみ読める(書き込み用 githubTokenSecret は grant しない)。
+    this.verifyExecutionRole = new iam.Role(this, "VerifyExecutionRole", {
+      assumedBy: new iam.ServicePrincipal("lambda.amazonaws.com"),
+      description:
+        "MicroVM verify execution role: read inputs/scenarios, PutObject to runs, read API key and read-only GitHub token",
+    });
+    this.verifyExecutionRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: "ReadInputPromptsOnly",
+        effect: iam.Effect.ALLOW,
+        actions: ["s3:GetObject"],
+        resources: [`${this.resultBucket.bucketArn}/*/inputs/*`],
+      }),
+    );
+    this.verifyExecutionRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: "ReadScenariosOnly",
+        effect: iam.Effect.ALLOW,
+        actions: ["s3:GetObject"],
+        resources: [`${this.resultBucket.bucketArn}/scenarios/*`],
+      }),
+    );
+    this.verifyExecutionRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: "WriteRunOutputsOnly",
+        effect: iam.Effect.ALLOW,
+        actions: ["s3:PutObject"],
+        resources: [`${this.resultBucket.bucketArn}/*/runs/*`],
+      }),
+    );
+    this.logGroup.grantWrite(this.verifyExecutionRole);
+    this.apiKeySecret.grantRead(this.verifyExecutionRole);
+    this.githubTokenReadonlySecret.grantRead(this.verifyExecutionRole);
 
     new cdk.CfnOutput(this, "ArtifactBucketName", {
       value: this.artifactBucket.bucketName,
@@ -146,6 +205,14 @@ export class BaseStack extends cdk.Stack {
     new cdk.CfnOutput(this, "GithubTokenSecretArn", {
       value: this.githubTokenSecret.secretArn,
       exportName: "KiroMicrovm-GithubTokenSecretArn",
+    });
+    new cdk.CfnOutput(this, "VerifyExecutionRoleArn", {
+      value: this.verifyExecutionRole.roleArn,
+      exportName: "KiroMicrovm-VerifyExecutionRoleArn",
+    });
+    new cdk.CfnOutput(this, "GithubTokenReadonlySecretArn", {
+      value: this.githubTokenReadonlySecret.secretArn,
+      exportName: "KiroMicrovm-GithubTokenReadonlySecretArn",
     });
     new cdk.CfnOutput(this, "LogGroupName", {
       value: this.logGroup.logGroupName,
