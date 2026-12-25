@@ -46,8 +46,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--stack-name", help="CloudFormation stack (overrides STACK_NAME)")
     p_run.add_argument("--image-name", help="MicroVM image name (overrides MICROVM_IMAGE_NAME)")
     p_run.add_argument(
+        "--execution-role-arn",
+        help="execution role ARN for run-microvm (or EXECUTION_ROLE_ARN env var); "
+        "takes precedence over --verify and the stack's ExecutionRoleArn",
+    )
+    p_run.add_argument(
+        "--verify", action="store_true",
+        help="verification run: use the image MICROVM_VERIFY_IMAGE_NAME "
+        "(default: kiro-microvm-verify) and the stack output VerifyExecutionRoleArn",
+    )
+    p_run.add_argument(
         "--json", action="store_true",
-        help="print a final JSON line: requestId, resultsDir, ok, exitCode, microvmId",
+        help="print a final JSON line: requestId, resultsDir, ok, exitCode, microvmId "
+        "(plus verify=true with --verify)",
     )
 
     p_list = subparsers.add_parser("list", parents=[common], help="list runs")
