@@ -2166,6 +2166,48 @@ class TestVerifyModeRun(unittest.TestCase):
         _, status, _, _ = self._run("verify", files)
         self.assertIn("a.png", status["skippedArtifacts"])
 
+    def _run_spy(self, mode, files):
+        with unittest.mock.patch.object(
+                hs, "contains_secret", wraps=hs.contains_secret) as spy:
+            result = self._run(mode, files)
+        return result, [c[0][0] for c in spy.call_args_list]
+
+    def test_verify_oversized_image_content_not_read(self):
+        files = {"report.json": b"{}", "report.md": b"x",
+                 "big.png": b"0" * (hs.MAX_SCREENSHOT_BYTES + 1),
+                 "ok.png": b"0"}
+        (ok, status, _, put_file), checked = self._run_spy("verify", files)
+        self.assertIn("big.png", status["skippedArtifacts"])
+        self.assertFalse(any(p.endswith("big.png") for p in checked))
+        keys = [c[0][1] for c in put_file.call_args_list]
+        self.assertFalse(any(k.endswith("big.png") for k in keys))
+
+    def test_verify_secret_filename_still_redacted(self):
+        files = {"report.json": b"{}", "report.md": b"x",
+                 "ghp_pat999.png": b"0" * (hs.MAX_SCREENSHOT_BYTES + 1)}
+        (_, status, _, put_file), checked = self._run_spy("verify", files)
+        self.assertIn("<redacted-filename-1>", status["skippedArtifacts"])
+        self.assertNotIn("ghp_pat999.png", status["skippedArtifacts"])
+        self.assertFalse(any("ghp_pat999" in p for p in checked))
+        keys = [c[0][1] for c in put_file.call_args_list]
+        self.assertFalse(any("ghp_pat999" in k for k in keys))
+
+    def test_verify_within_limit_image_checked_and_put(self):
+        files = {"report.json": b"{}", "report.md": b"x", "ok.png": b"0"}
+        (_, status, _, put_file), checked = self._run_spy("verify", files)
+        self.assertTrue(any(p.endswith("ok.png") for p in checked))
+        self.assertIn("ok.png", status["artifacts"])
+        keys = [c[0][1] for c in put_file.call_args_list]
+        self.assertTrue(any(k.endswith("ok.png") for k in keys))
+
+    def test_implementation_mode_still_checks_all_content(self):
+        files = {"report.json": b"{}", "report.md": b"x",
+                 "big.png": b"0" * (hs.MAX_SCREENSHOT_BYTES + 1)}
+        (_, status, _, _), checked = self._run_spy(None, files)
+        self.assertTrue(any(p.endswith("big.png") for p in checked))
+        self.assertIn("big.png", status["artifacts"])
+        self.assertEqual(status["skippedArtifacts"], [])
+
     def test_implementation_mode_not_limited(self):
         files = {"report.json": b"{}", "report.md": b"x",
                  "big.png": b"0" * (hs.MAX_SCREENSHOT_BYTES + 1)}
