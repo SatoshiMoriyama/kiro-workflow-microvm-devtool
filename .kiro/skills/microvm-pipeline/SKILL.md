@@ -5,7 +5,7 @@ description: Split pipeline that divides one request into a "lead (shared founda
 
 # microvm-pipeline
 
-A dynamic pipeline that implements one implementation request using several kiro-cli instances on MicroVMs. It runs **task decomposition -> lead task -> lead merge -> parallel tasks -> merge of all parallel tasks -> one multi-model review of the whole -> fix loop for findings -> PR** inside **a single run_workflow**.
+A dynamic pipeline that implements one implementation request using several kiro-cli instances on MicroVMs. It runs **task decomposition -> lead task -> lead merge -> parallel tasks -> merge of all parallel tasks -> one multi-model review of the whole -> fix loop for findings -> (optional) verify -> PR** inside **a single run_workflow**. The verify step runs the app on a separate verification MicroVM and collects screenshots; it runs only when the user opts in (see "Verification step").
 
 The step-specific rules have their primary source in the dedicated agent definitions under `.kiro/agents/` (microvm-split / microvm-run / microvm-merge / microvm-pr). This skill keeps only the overall structure, the review policy and the pause mediation, and does not duplicate the same rules.
 
@@ -26,6 +26,7 @@ The role of this skill is to receive a request, assemble one workflow (the workf
 - **The AWS profile is a required input. There is no default fallback** (public-release premise). Ask the user every time in step 1, state it in the workflowPrompt, and pass it to each step.
 - The GitHub flow of the MicroVM goes only as far as "clone the given base branch -> create a kiro/<requestId> branch and work -> push"; it does not merge. The base is passed to run-microvm as the base branch (`--base-branch`).
 - The author of the implementation commits made on the MicroVM is set at deploy time (`kiro-bot <kiro-bot@users.noreply.github.com>` when unspecified; see the README section on configuring the commit author). The pipeline and individual runs do not change it. The merge commits made by microvm-merge use the author of the local git configuration. If you want both to use the same identity, set the same author as the local one (an email tied to the GitHub account) at deploy time.
+- Only for the verify step (opt-in): the verification stack must be deployed (`VerifyExecutionRoleArn` output and the `kiro-microvm-verify` image) and the read-only PAT secret `kiro-microvm/github-token-readonly` populated. See `docs/verify-artifacts.md`. If either is missing, report it and ask the user whether to skip the verify step.
 - The review follows workflow-review.md (the user's global steering): two parallel lines, a mid-tier Claude and a mid-tier GPT, plus a mid-tier aggregation. Do not use top-tier models or high effort. Resolve model IDs from the live list of the execution environment (do not hard-code them).
 
 ## Branch structure
@@ -39,6 +40,7 @@ main
      └─ parallel task C: same as above                                                              ┘
      (after all parallel merges) multi-model review of the whole integration branch
      ├─ fix-up         : if there are findings, MicroVM fixes them on a new kiro/<reqId2> -> push -> merge -> delete kiro/<reqId2> -> re-review (max 3)
+     ├─ verify (opt-in): verification MicroVM (--verify) clones the integration branch read-only, runs the app, returns screenshots and per-expectation records (nothing is pushed or merged)
  -> once APPROVED, create the PR integration branch -> main
 ```
 
@@ -54,6 +56,19 @@ A work branch kiro/<requestId> is deleted from origin after it has been merged i
 - **Triage after aggregation (the orchestrator decides)**: in a round where the aggregated verdict is not APPROVED, pause with send_message(severity=warning) so the orchestrator can triage. The orchestrator sorts each finding into "fix / reject / defer" without asking the user, and continues the loop. Triage checks: the finding targets this branch's own change (not a diff inherited from the base branch), it does not contradict the design docs / ADR / confirmed specifications, and blocking vs non-blocking. Rejected and deferred findings stay in the review finding with status=rejected and a rejectionReason. Report the result to the user in 1-2 lines. Return to the user only when: (a) the triage touches the user's stated requirements or a confirmed specification, (b) maxIterations is reached, (c) the same point is raised again across a rejection for 2 or more rounds. If APPROVED, do not pause and go to the PR.
 - **Reject findings that contradict confirmed specifications**: the aggregation step verifies whether each finding concerns the changes of this branch (the diff from base), and keeps the findings that contradict the confirmed policy or design with a rejection reason (do not bury them; keep them).
 
+## Verification step (optional, opt-in)
+
+Runs the app of the integration branch on a verification MicroVM and collects evidence (screenshots and per-expectation records). The mechanism is described in `docs/verify-artifacts.md`; the agent rules are in `.kiro/agents/microvm-run.md` ("Verification runs") and `.kiro/agents/microvm-pr.md` ("Attaching verification artifacts").
+
+- **Opt-in only**: run it only when the user asks for it in step 1. Suggest it when the request changes a UI or a web app; never start it on your own. Tasks without an app are not affected.
+- **Position**: after the fix loop ends (APPROVED, or the loop finished with the user's decision) and before the recurrence-prevention check. The check then also sees failures of the verify step.
+- **Inputs**: the PROMPT states how to start the app, the steps and the expectations, with an identifier per expectation (for example E1, E2). Scenarios stored in S3 under `scenarios/<scenarioId>/` are read only by the verification role; the PROMPT tells the run to fetch them. Creating and storing scenarios is out of scope here (see Issue #28).
+- **Run**: microvm-run starts `kiro-microvm run --verify` with the integration branch as base. The run only clones and operates the app; it does not push, so the push cross-checks do not apply. Run it with the same AWS_PROFILE.
+- **Collect**: report the per-expectation records (`report.md` / `report.json`), the screenshot list, and `skippedArtifacts` (the size and count limit are in `docs/verify-image-measurement.md`). Report facts only.
+- **No judgement here**: pass/fail, pass rate and how much of the result goes back to the implementation side are decided by the orchestrator, not by this step or the verification MicroVM. Show the facts to the user and let the user decide.
+- **PR**: microvm-pr attaches the screenshots to the PR body (images are unmasked; the test data of the app must not contain secrets).
+- **Failure**: `ok=false`, an unresolved verify image or role, or a run that did not start (expired credentials) pauses the workflow with send_message(warning). Do not retry or skip on your own.
+
 ## Lint policy (required when the repository has a linter)
 
 - **Applies when a lint is defined**: a `lint` script in package.json, or a linter config in the repository (ESLint, Ruff, etc.). If none exists, skip and say so in the step report.
@@ -64,7 +79,7 @@ A work branch kiro/<requestId> is deleted from origin after it has been merged i
 - **Report**: each step reports the lint command, the result (pass / fixed / pending decision), and the files changed by fixes.
 
 ## Recurrence-prevention check step (mandatory, never skipped)
-Runs for every target repository, after the fix loop ends (APPROVED, or the loop finished with the user's decision) and before the pr step. Do not skip it even when there were no findings; then report "no findings" and still do the steering inventory part.
+Runs for every target repository, after the fix loop ends (APPROVED, or the loop finished with the user's decision) and after the verify step if there is one, and before the pr step. Do not skip it even when there were no findings; then report "no findings" and still do the steering inventory part.
 - **Inputs**: all review findings of the run (including rejected / deferred ones), failed or retried MicroVM runs (ok=false, failed push, lint failures), and the target repository's steering / rule documents (e.g. `.kiro/steering/`, `packages/image/steering/`).
 - **Primary judgement (the agent decides, not the user)**: for each finding or failure, decide "checkable / not checkable" by a deterministic check (lint rule, test, script, hook), with a one-line reason, and decide "add / do not add" with a reason. Prefer a check when the criterion is mechanical and false positives are rare. Not checkable examples: design taste, naming judgement, scope judgement.
 - **Steering inventory**: list each constraint of the steering documents and classify it as enforceable / conditionally enforceable / not enforceable with the means or the reason. Pick at most one new candidate per run and record why.
@@ -81,6 +96,7 @@ Runs for every target repository, after the fix loop ends (APPROVED, or the loop
 - **REPO_URL** (required): the target repository (https://github.com/owner/repo.git).
 - **Request** (required): the overall picture of the work to implement.
 - The base defaults to main (the branch the integration branch is created from). Ask if another origin is needed.
+- **Verification** (optional): ask only when the request touches a UI or a web app. If the user wants it, also get how to start the app and the expectations (or the S3 scenario ID). Default is no verification.
 
 ### 2. Assemble and start one workflow
 
@@ -95,6 +111,7 @@ Describe one pipeline in the workflowPrompt of run_workflow and start it. The re
 | merge-all | microvm-merge |
 | review | semantic_reviewer x 2 (mid-tier Claude / mid-tier GPT) + wf-review-aggregator |
 | fix-loop (maxIterations 3) | microvm-run -> microvm-merge -> re-review |
+| verify (optional, opt-in) | microvm-run (`--verify`); the images go to the PR through microvm-pr |
 | check-proposal (mandatory) | general agent runs the judgement and presents to the user (no wf-coder); if (a), hand the check to a new MicroVM task: microvm-run -> microvm-merge |
 | pr | microvm-pr |
 
@@ -102,6 +119,7 @@ Always include in the workflowPrompt:
 - Run-specific values: AWS_PROFILE, REPO_URL, the request, and the base (default main).
 - Each step uses the dedicated agent in the table above.
 - The gist of the review policy: once after all parallel merges, mid-tier Claude + mid-tier GPT + mid-tier aggregation (model IDs resolved from the live list, never hard-coded). Fixes always go on a new branch on MicroVM, maxIterations 3, pause in a round that is not APPROVED and let the orchestrator triage (ask the user only in the cases listed in the mediation section). Keep findings that contradict confirmed specifications with a rejection reason.
+- The gist of the verification step, only when the user opted in: after the fix loop and before the recurrence-prevention check, run `--verify` with the PROMPT's app start command and expectations, collect facts and screenshots, make no pass/fail judgement, and pause on failure. Omit it entirely when the user did not opt in.
 - The gist of the lint policy: if the repository has a linter, run it in every implementation task before push and on the integration branch before the pr step. Fix what can be fixed; pause with send_message(warning) for anything that needs a decision. Never bypass lint.
 - The gist of the recurrence-prevention check step: mandatory between the fix loop and the pr step, never skipped. Judge each finding as checkable / not checkable, inventory steering constraints, propose a linter instead of installing one, and pause to present the result before the pr step.
 - Language of the pipeline artifacts: the prose of artifacts is written in Japanese. Commits are a single-line Conventional Commits message (in Japanese). PR bodies are written in Japanese.
@@ -116,6 +134,8 @@ When the workflow pauses with send_message(warning), mediate to the user accordi
   - "Fix": continue the fix-loop with update_workflow (extend_repeat or resume). In the next round's fixing MicroVM run, state explicitly which findings to fix and which to reject or defer. Tell the workflow that rejected or deferred findings should be left in the matching review finding with status=rejected / rejectionReason.
   - "No action needed (all misjudgement / non-blocking)": complete the loop with update_status and proceed to the pr step.
 - **The first review aggregation (review-r1-aggregate) is APPROVED**: no pause is raised, but the fix-loop still starts and its steps only return SKIPPED. As soon as you are notified that review-r1-aggregate completed with APPROVED, close the loop with update_workflow update_status (nodeId `fix-loop`, status `completed`) so the SKIPPED sessions are not spawned. Check the verdict in review.json first.
+- **The verify step fails or cannot start** (`ok=false`, verify image or role unresolved, expired credentials, a clone authentication error of the read-only PAT): present the facts and ask the user to choose retry, skip the verify step, or abort. Do not skip it on your own.
+- **The verify step finishes**: show the user the per-expectation records and the screenshots (open the images locally if useful) and let the user judge. Do not state pass/fail on your own.
 - **A lint finding needs a decision**: present the rule, file, line and the options (fix by behavior change, relax the rule, defer) and ask the user to choose. Do not disable or relax lint on your own.
 - **Recurrence-prevention check proposal**: present the table and adoption proposals, ask the user to adjust (add / do not add, MicroVM task or Issue), then continue to the pr step.
 - **maxIterations reached**: summarize the remaining findings and ask the user whether to run one more round (extend_repeat) or to finish with the findings left (update_status completed). Do not rewrite the verdict to APPROVED on your own.
