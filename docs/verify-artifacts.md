@@ -13,7 +13,7 @@ Issue #24。実装した変更を、ブラウザで操作して期待結果ご�
 - 合否判定、通過率の集計
 - 結果の返却範囲(どこまでをホストに返すか)の設計
 - 画像のマスク(画像はマスクされない。テスト用データは機密を含まないものにする)
-- シナリオ S3 への自動アップロード(#28)
+- シナリオ S3 への自動アップロード(`issue-with-scenario` スキルで対応済み、#28)
 
 ## 構成
 
@@ -43,6 +43,8 @@ Issue #24。実装した変更を、ブラウザで操作して期待結果ご�
 ### シナリオの S3 キー規約
 
 result バケットの `scenarios/<scenarioId>/` に置く。例: `scenarios/verify-sample/scenario.md`。
+
+Issue に紐づくシナリオは `scenarios/<owner>/<repo>/issue-<番号>.md` に置く(`issue-with-scenario` スキルが保存)。
 
 ### 読み取り専用 PAT
 
