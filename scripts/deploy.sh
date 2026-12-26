@@ -14,8 +14,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 echo "[deploy] 1/3 Deploying BaseStack"
 pnpm --filter infra exec cdk deploy KiroMicrovmBase --require-approval never
 
-echo "[deploy] 2/3 Zipping the image and uploading it to the artifact bucket"
+echo "[deploy] 2/3 Zipping the images (implementation + verify) and uploading them to the artifact bucket"
 "$ROOT/scripts/package-image.sh"
+IMAGE_VARIANT=verify "$ROOT/scripts/package-image.sh"
 
 echo "[deploy] 3/3 Deploying ImageStack (the image build runs here)"
 pnpm --filter infra exec cdk deploy KiroMicrovmImage --require-approval never

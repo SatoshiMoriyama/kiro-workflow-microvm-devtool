@@ -15,6 +15,8 @@ export interface ImageStackProps extends cdk.StackProps {
   readonly logGroup: logs.ILogGroup;
   readonly apiKeySecret: secretsmanager.ISecret;
   readonly githubTokenSecret: secretsmanager.ISecret;
+  /** 検証用イメージに渡す読み取り専用 PAT の Secret。 */
+  readonly githubTokenReadonlySecret: secretsmanager.ISecret;
   /**
    * MicroVM 内 kiro-cli の実装コミットの author 名。
    * 未指定時はイメージ側既定の kiro-bot。
@@ -80,6 +82,13 @@ export class ImageStack extends cdk.Stack {
       : "PLACEHOLDER-run-package-image-sh-first";
     const artifactKey = `code/app-${artifactHash}.zip`;
 
+    // 検証用 zip のハッシュ(IMAGE_VARIANT=verify の package-image.sh が書き出す)。
+    const verifyHashFile = path.join(__dirname, "..", "artifact-hash-verify.txt");
+    const verifyArtifactHash = fs.existsSync(verifyHashFile)
+      ? fs.readFileSync(verifyHashFile, "utf-8").trim()
+      : "PLACEHOLDER-run-package-image-sh-first";
+    const verifyArtifactKey = `code/app-verify-${verifyArtifactHash}.zip`;
+
     const region = cdk.Stack.of(this).region;
     const baseImageArn = `arn:aws:lambda:${region}:aws:microvm-image:al2023-1`;
     const baseImageVersion = this.node.tryGetContext("baseImageVersion") ?? "2";
@@ -100,6 +109,15 @@ export class ImageStack extends cdk.Stack {
       "gitAuthorEmail / KIRO_GIT_AUTHOR_EMAIL",
       props.gitAuthorEmail,
     );
+
+    const authorEnv = [
+      ...(gitAuthorName
+        ? [{ key: "KIRO_GIT_AUTHOR_NAME", value: gitAuthorName }]
+        : []),
+      ...(gitAuthorEmail
+        ? [{ key: "KIRO_GIT_AUTHOR_EMAIL", value: gitAuthorEmail }]
+        : []),
+    ];
 
     const image = new CfnMicrovmImage(this, "KiroMicrovmImage", {
       name: "kiro-microvm",
@@ -128,13 +146,7 @@ export class ImageStack extends cdk.Stack {
           key: "GITHUB_TOKEN_SECRET_ARN",
           value: props.githubTokenSecret.secretArn,
         },
-        // デプロイ時設定のコミット author。未指定ならイメージ側(hook_server.py)既定の kiro-bot。
-        ...(gitAuthorName
-          ? [{ key: "KIRO_GIT_AUTHOR_NAME", value: gitAuthorName }]
-          : []),
-        ...(gitAuthorEmail
-          ? [{ key: "KIRO_GIT_AUTHOR_EMAIL", value: gitAuthorEmail }]
-          : []),
+        ...authorEnv,
       ],
       // ready/run はフックの有効化フラグ(ENABLED/DISABLED)。
       // 実際のパス(/aws/lambda-microvms/runtime/v1/{ready,run})はサーバ側が実装する。
@@ -160,8 +172,64 @@ export class ImageStack extends cdk.Stack {
       },
     });
 
+    // 検証用イメージ。実装用とリソース・フック・ネットワークは同値で、
+    // 環境変数(KIRO_MICROVM_MODE=verify, 読み取り専用 PAT)と zip だけが異なる。
+    const verifyImage = new CfnMicrovmImage(this, "KiroMicrovmVerifyImage", {
+      name: "kiro-microvm-verify",
+      description:
+        "MicroVM 上で Kiro CLI を headless 実行し動作検証(Playwright)の成果物を S3 に格納する",
+      baseImageArn,
+      baseImageVersion,
+      additionalOsCapabilities: [],
+      buildRoleArn: props.buildRole.roleArn,
+      codeArtifact: {
+        uri: props.artifactBucket.s3UrlForObject(verifyArtifactKey),
+      },
+      // docs/verify-image-measurement.md にメモリ使用量の実測が無いため、実装用と同じ 2048 を維持する。
+      // ブラウザ(Chromium)でメモリ不足が出る場合は 4096 に上げる。
+      resources: [{ minimumMemoryInMiB: 2048 }],
+      cpuConfigurations: [{ architecture: "ARM_64" }],
+      egressNetworkConnectors: [internetEgressArn],
+      environmentVariables: [
+        { key: "RESULT_BUCKET", value: props.resultBucket.bucketName },
+        {
+          key: "KIRO_API_KEY_SECRET_ARN",
+          value: props.apiKeySecret.secretArn,
+        },
+        // 検証用は読み取り専用 PAT の Secret のみ参照する。
+        {
+          key: "GITHUB_TOKEN_SECRET_ARN",
+          value: props.githubTokenReadonlySecret.secretArn,
+        },
+        ...authorEnv,
+        { key: "KIRO_MICROVM_MODE", value: "verify" },
+      ],
+      hooks: {
+        port: 8080,
+        microvmImageHooks: {
+          ready: "ENABLED",
+          readyTimeoutInSeconds: 60,
+        },
+        microvmHooks: {
+          run: "ENABLED",
+          runTimeoutInSeconds: 60,
+        },
+      },
+      logging: {
+        cloudWatch: {
+          logGroup: props.logGroup.logGroupName,
+        },
+      },
+    });
+
     new cdk.CfnOutput(this, "MicrovmImageName", { value: image.name });
     new cdk.CfnOutput(this, "MicrovmImageRef", { value: image.ref });
+    new cdk.CfnOutput(this, "MicrovmVerifyImageName", {
+      value: verifyImage.name,
+    });
+    new cdk.CfnOutput(this, "MicrovmVerifyImageRef", {
+      value: verifyImage.ref,
+    });
     new cdk.CfnOutput(this, "ArtifactKey", { value: artifactKey });
   }
 }

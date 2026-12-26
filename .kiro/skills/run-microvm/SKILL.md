@@ -32,6 +32,7 @@ Do not assume defaults; confirm each time:
 - **REPO_URL** (optional): the target repository when the GitHub flow (clone -> create branch -> work -> commit -> push -> generate report) is wanted. Only the form `https://github.com/owner/repo.git` is accepted (limited to `https://github.com/` URLs).
   - **If empty, there is no GitHub flow**: only the PROMPT work runs and the artifacts go to S3 (the classic mode). Ask whether repository work is wanted, and ask for REPO_URL only if it is.
 - **BASE_BRANCH** (optional): the starting branch when REPO_URL is given. Default `main`. Use the default unless told otherwise.
+- **Verification launch** (optional): `--verify` runs the verification image (`kiro-microvm-verify`) with the verification execution role (stack output `VerifyExecutionRoleArn`). `--execution-role-arn <arn>` specifies the role explicitly and takes priority (`--execution-role-arn` > `--verify` > default). Use it only when asked.
 
 ### 2. Run it
 
@@ -52,6 +53,18 @@ Classic mode (without REPO_URL):
 ```bash
 AWS_PROFILE=<profile> PROMPT="<the work requested by the user>" kiro-microvm run --json
 ```
+
+Verification launch (only when asked):
+
+```bash
+AWS_PROFILE=<profile> PROMPT="<the verification work>" \
+kiro-microvm run --json --verify --repo-url "https://github.com/owner/repo.git"
+# explicit role (highest priority):
+#   ... kiro-microvm run --json --verify --execution-role-arn <arn> ...
+```
+
+- Prerequisites for the verification launch: the verification image (`kiro-microvm-verify`) and `VerifyExecutionRoleArn` are deployed, and `kiro-microvm/github-token-readonly` has a value. If not, tell the user and stop.
+- Screenshots are collected into `resultsDir` (directly under it) together with the other artifacts. Those over the limit are listed in `skippedArtifacts` of `status.json`. Present them as facts only; pass or fail and the handling of results stay with the caller.
 
 - To change the base branch, add `--base-branch "<branch>"`. To fix the request ID, add `--request-id <id>` (otherwise one is generated).
 - Progress is written to **stderr**. With `--json`, the **last line of stdout** is a JSON object `{"requestId","resultsDir","ok","exitCode","microvmId"}`. Parse that line.

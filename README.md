@@ -34,6 +34,7 @@ These are not implemented. They are listed as constraints and future work.
 ├─ package.json
 ├─ packages/
 │  ├─ infra/        # CDK (TypeScript): S3 x2 + IAM x2 + CfnMicrovmImage
+│  ├─ image-verify/ # verify image layer (Chromium + Playwright) appended to packages/image
 │  ├─ image/        # MicroVM image contents (code artifact)
 │  │  ├─ Dockerfile       # al2023-minimal + awscli + Node 22 + pnpm + kiro-cli (musl) + Python hook server
 │  │  ├─ hook_server.py   # /ready returns 200; /run runs Kiro CLI and puts outputs + status.json to S3
@@ -48,7 +49,9 @@ These are not implemented. They are listed as constraints and future work.
 │  ├─ skills/       # run-microvm (one request on a VM) / microvm-pipeline (split pipeline)
 │  └─ agents/       # per-step agents for the pipeline (split / run / merge / pr)
 ├─ docs/
-│  └─ microvm-pipeline-agents.md   # notes on the dedicated-agent design
+│  ├─ microvm-pipeline-agents.md   # notes on the dedicated-agent design
+│  ├─ verify-artifacts.md          # verify mode: procedure, example, acceptance checks (Japanese)
+│  └─ verify-image-measurement.md  # measurements and decided limits for the verify image (Japanese)
 └─ README.md
 ```
 
@@ -98,7 +101,14 @@ AWS_PROFILE=<your-profile> aws secretsmanager put-secret-value \
 # GitHub PAT (only for the GitHub flow). Use a fine-grained PAT limited to one repository.
 AWS_PROFILE=<your-profile> aws secretsmanager put-secret-value \
   --secret-id kiro-microvm/github-token --secret-string 'github_pat_...' --region ap-northeast-1
+
+# Read-only GitHub PAT (only for verify mode). Use a fine-grained PAT limited to one repository
+# with Contents: read only (no write permission).
+AWS_PROFILE=<your-profile> aws secretsmanager put-secret-value \
+  --secret-id kiro-microvm/github-token-readonly --secret-string 'github_pat_...' --region ap-northeast-1
 ```
+
+`pnpm deploy` also builds the verify image (`kiro-microvm-verify`, with Chromium and Playwright) next to the regular image. It uses its own execution role and reads only the read-only PAT. See [docs/verify-artifacts.md](docs/verify-artifacts.md).
 
 ### 3. Install the CLI
 
@@ -147,6 +157,18 @@ kiro-microvm list
 kiro-microvm show <request-id>
 kiro-microvm stats        # success rate, total credits used, runs without credit data
 ```
+
+#### Verify mode
+
+```bash
+# Run on the verify image (kiro-microvm-verify) with the verify execution role
+kiro-microvm run --verify "<prompt>" --repo-url https://github.com/owner/repo.git --base-branch main
+
+# Explicit execution role (takes precedence over --verify)
+kiro-microvm run --verify --execution-role-arn arn:aws:iam::<ACCOUNT_ID>:role/<role> "<prompt>"
+```
+
+Precedence for the execution role: `--execution-role-arn` > `--verify` > default. Verify mode is opt-in. The procedure, a prompt example, and acceptance checks are in [docs/verify-artifacts.md](docs/verify-artifacts.md).
 
 Results are collected under `~/.local/share/kiro-microvm/results/<requestId>/` (override with `KIRO_MICROVM_RESULTS_DIR`). The CLI waits for `status.json` to appear, prints `ok` and `exitCode` (and whether a work report exists), and terminates the MicroVM.
 
@@ -237,6 +259,12 @@ Your current directory does not need to be this repository. Use the skills from 
   - **Input validation:** `repoUrl` must be directly under `https://github.com/`. URLs with userinfo such as `user:pass@`, other hosts, and non-HTTPS are rejected. `baseBranch` and the `requestId` in the branch name are normalized to safe characters (alphanumerics and `-_./`).
   - **Author:** the author and committer are also fixed through `GIT_AUTHOR_*` / `GIT_COMMITTER_*`, in addition to the prompt's `git config` instructions. The helper's username answer stays `kiro-bot` (GitHub token auth ignores it).
   - **Required reports:** `report.json` / `report.md` are required artifacts. If they are missing, skipped by secret detection, or fail to upload, that is recorded in `failedUploads` and `ok=false`.
+
+### Role separation for verify mode
+
+- The regular execution role and the verify execution role (`VerifyExecutionRole`) are separate. Objects under `scenarios/*` in the result bucket (test scenarios) can be read only by the verify role. The regular role has an explicit Deny on `s3:GetObject` for `scenarios/*`.
+- The verify role can read only the read-only PAT Secret (`kiro-microvm/github-token-readonly`), not the read/write PAT.
+- **Screenshots are not masked.** Secret masking applies to text outputs. Images are uploaded as they are, so test data and scenarios must not contain secrets or personal data.
 
 ### Limits of approach A (PAT extractability)
 

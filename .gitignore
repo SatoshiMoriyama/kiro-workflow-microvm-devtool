@@ -12,3 +12,4 @@ blog/
 .agents/
 *.egg-info/
 build/
+packages/infra/artifact-hash-verify.txt

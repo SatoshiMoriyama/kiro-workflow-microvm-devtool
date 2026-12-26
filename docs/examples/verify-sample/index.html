@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <title>検証サンプル</title>
+  <style>
+    body { font-family: sans-serif; margin: 2rem; }
+    section { margin-bottom: 2rem; }
+    button { padding: 0.5rem 1rem; }
+    #message { margin-top: 0.5rem; font-weight: bold; }
+  </style>
+</head>
+<body>
+  <h1 id="title">検証サンプル</h1>
+
+  <section>
+    <h2>カウンタ</h2>
+    <p>カウント: <span id="count">0</span></p>
+    <button id="increment" type="button">+1</button>
+  </section>
+
+  <section>
+    <h2>あいさつ</h2>
+    <form id="greet-form">
+      <label>名前 <input id="name" type="text"></label>
+      <button id="greet" type="submit">送信</button>
+    </form>
+    <p id="message"></p>
+  </section>
+
+  <script src="app.js"></script>
+</body>
+</html>

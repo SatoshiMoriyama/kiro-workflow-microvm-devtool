@@ -40,6 +40,7 @@ const image = new ImageStack(app, "KiroMicrovmImage", {
   logGroup: base.logGroup,
   apiKeySecret: base.apiKeySecret,
   githubTokenSecret: base.githubTokenSecret,
+  githubTokenReadonlySecret: base.githubTokenReadonlySecret,
   // コミット author(MicroVM 内 kiro-cli)。
   // 指定方法: `-c gitAuthorName=... -c gitAuthorEmail=...` または
   // 環境変数 KIRO_GIT_AUTHOR_NAME / KIRO_GIT_AUTHOR_EMAIL(コンテキスト優先)。

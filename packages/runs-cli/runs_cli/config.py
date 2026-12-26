@@ -18,12 +18,14 @@ APP_NAME = "kiro-microvm"
 DEFAULT_REGION = "ap-northeast-1"
 DEFAULT_STACK_NAME = "KiroMicrovmBase"
 DEFAULT_IMAGE_NAME = "kiro-microvm"
+DEFAULT_VERIFY_IMAGE_NAME = "kiro-microvm-verify"
 
 KEYS = (
     "AWS_PROFILE",
     "AWS_REGION",
     "STACK_NAME",
     "MICROVM_IMAGE_NAME",
+    "MICROVM_VERIFY_IMAGE_NAME",
     "KIRO_MICROVM_RESULTS_DIR",
 )
 
@@ -31,6 +33,7 @@ _DEFAULTS = {
     "AWS_REGION": DEFAULT_REGION,
     "STACK_NAME": DEFAULT_STACK_NAME,
     "MICROVM_IMAGE_NAME": DEFAULT_IMAGE_NAME,
+    "MICROVM_VERIFY_IMAGE_NAME": DEFAULT_VERIFY_IMAGE_NAME,
 }
 
 
@@ -89,6 +92,7 @@ class Config:
     stack_name: str
     image_name: str
     results_dir: str
+    verify_image_name: str = DEFAULT_VERIFY_IMAGE_NAME
 
     def require_profile(self) -> str:
         """Return AWS_PROFILE or raise ConfigError. There is no default."""
@@ -126,4 +130,5 @@ def resolve(
         stack_name=get("STACK_NAME") or DEFAULT_STACK_NAME,
         image_name=get("MICROVM_IMAGE_NAME") or DEFAULT_IMAGE_NAME,
         results_dir=os.path.abspath(os.path.expanduser(results_dir)),
+        verify_image_name=get("MICROVM_VERIFY_IMAGE_NAME") or DEFAULT_VERIFY_IMAGE_NAME,
     )

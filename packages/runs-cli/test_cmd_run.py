@@ -115,7 +115,8 @@ class FakeAws:
 def _args(**kw):
     base = dict(prompt=None, repo_url=None, base_branch=None, request_id=None,
                 profile=None, region=None, stack_name=None, image_name=None,
-                results_dir=None, json=False)
+                results_dir=None, json=False,
+                execution_role_arn=None, verify=False)
     base.update(kw)
     return argparse.Namespace(**base)
 
@@ -283,6 +284,148 @@ class TestRun(unittest.TestCase):
         fake = FakeAws()
         self._run(fake)
         self.assertEqual(fake.put_body.decode("utf-8"), cmd_run.DEFAULT_PROMPT)
+
+
+ROLE_A = "arn:aws:iam::123456789012:role/explicit"
+ROLE_V = "arn:aws:iam::123456789012:role/verify"
+
+
+class VerifyFakeAws(FakeAws):
+    """FakeAws that answers per-key stack outputs (verify_role=None -> 'None')."""
+
+    def __init__(self, verify_role=ROLE_V, **kw):
+        super().__init__(**kw)
+        self.verify_role = verify_role
+
+    def __call__(self, cmd, **kwargs):
+        joined = " ".join(cmd[5:])
+        if cmd[5] == "cloudformation":
+            self.calls.append(cmd)
+            if "ResultBucketName" in joined:
+                out = "bucket-1\n"
+            elif "VerifyExecutionRoleArn" in joined:
+                out = (self.verify_role or "None") + "\n"
+            else:
+                out = "arn:aws:iam::123456789012:role/default\n"
+            return subprocess.CompletedProcess(cmd, 0, out, "")
+        return super().__call__(cmd, **kwargs)
+
+    def outputs_asked(self):
+        return [c[c.index("--query") + 1] for c in self.calls if c[5] == "cloudformation"]
+
+
+class TestVerifyOptions(unittest.TestCase):
+    setUp = TestRun.setUp
+    tearDown = TestRun.tearDown
+    _run = TestRun._run
+
+    def _call(self, fake):
+        return next(c for c in fake.calls if c[5:7] == ["lambda-microvms", "run-microvm"])
+
+    def _opt(self, call, name):
+        return call[call.index(name) + 1]
+
+    def _image_query(self, fake):
+        c = next(c for c in fake.calls if c[5:7] == ["lambda-microvms", "list-microvm-images"])
+        return c[c.index("--query") + 1]
+
+    def test_default_path_unchanged(self):
+        fake = VerifyFakeAws()
+        code, out, err = self._run(fake, json=True)
+        self.assertEqual(code, 0)
+        call = self._call(fake)
+        self.assertEqual(self._opt(call, "--execution-role-arn"),
+                         "arn:aws:iam::123456789012:role/default")
+        self.assertEqual(self._opt(call, "--image-identifier"), "arn:image")
+        self.assertIn("name=='kiro-microvm'", self._image_query(fake))
+        self.assertFalse(any("VerifyExecutionRoleArn" in q for q in fake.outputs_asked()))
+        self.assertEqual(set(json.loads(out.strip().splitlines()[-1])),
+                         {"requestId", "resultsDir", "ok", "exitCode", "microvmId"})
+        self.assertNotIn("verify:", err)
+
+    def test_verify_uses_verify_image_and_role(self):
+        fake = VerifyFakeAws()
+        code, out, err = self._run(fake, verify=True, json=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(self._opt(self._call(fake), "--execution-role-arn"), ROLE_V)
+        self.assertIn("name=='kiro-microvm-verify'", self._image_query(fake))
+        self.assertIs(json.loads(out.strip().splitlines()[-1])["verify"], True)
+        self.assertIn(f"[run] verify: image=kiro-microvm-verify role={ROLE_V}", err)
+
+    def test_explicit_role_beats_verify_and_skips_stack_lookup(self):
+        fake = VerifyFakeAws()
+        code, _, _ = self._run(fake, verify=True, execution_role_arn=ROLE_A)
+        self.assertEqual(code, 0)
+        self.assertEqual(self._opt(self._call(fake), "--execution-role-arn"), ROLE_A)
+        self.assertEqual(len(fake.outputs_asked()), 1)  # ResultBucketName only
+        self.assertIn("ResultBucketName", fake.outputs_asked()[0])
+
+    def test_explicit_role_without_verify(self):
+        fake = VerifyFakeAws()
+        code, out, _ = self._run(fake, execution_role_arn=ROLE_A, json=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(self._opt(self._call(fake), "--execution-role-arn"), ROLE_A)
+        self.assertIn("name=='kiro-microvm'", self._image_query(fake))
+        self.assertNotIn("verify", json.loads(out.strip().splitlines()[-1]))
+
+    def test_role_from_env_and_cli_wins(self):
+        env_role = "arn:aws:iam::111111111111:role/fromenv"
+        with mock.patch.dict(os.environ, {"EXECUTION_ROLE_ARN": env_role}):
+            fake = VerifyFakeAws()
+            self._run(fake)
+            self.assertEqual(self._opt(self._call(fake), "--execution-role-arn"), env_role)
+            fake = VerifyFakeAws()
+            self._run(fake, execution_role_arn=ROLE_A, request_id="req-test-2")
+            self.assertEqual(self._opt(self._call(fake), "--execution-role-arn"), ROLE_A)
+
+    def test_invalid_arn_stops_before_aws(self):
+        for bad in ("not-an-arn", "arn:aws:iam::123:role/x", "arn:aws:iam::123456789012:user/x"):
+            fake = VerifyFakeAws()
+            code, _, err = self._run(fake, execution_role_arn=bad)
+            self.assertEqual(code, 1)
+            self.assertIn("Invalid execution role ARN", err)
+            self.assertEqual(fake.calls, [])
+
+    def test_invalid_arn_from_env(self):
+        with mock.patch.dict(os.environ, {"EXECUTION_ROLE_ARN": "bad"}):
+            fake = VerifyFakeAws()
+            code, _, err = self._run(fake)
+        self.assertEqual(code, 1)
+        self.assertIn("Invalid execution role ARN", err)
+        self.assertEqual(fake.calls, [])
+
+    def test_verify_output_unset_is_clear_error(self):
+        fake = VerifyFakeAws(verify_role=None)
+        code, _, err = self._run(fake, verify=True)
+        self.assertEqual(code, 1)
+        self.assertIn("VerifyExecutionRoleArn", err)
+        self.assertIn("cdk deploy", err)
+        self.assertNotIn("lambda-microvms run-microvm", fake.keys())
+
+    def test_image_name_beats_verify_image(self):
+        fake = VerifyFakeAws()
+        self._run(fake, verify=True, image_name="custom-img")
+        self.assertIn("name=='custom-img'", self._image_query(fake))
+        self.assertEqual(self._opt(self._call(fake), "--execution-role-arn"), ROLE_V)
+
+    def test_verify_image_name_from_config_file(self):
+        cfg_dir = os.path.join(self._tmp.name, "kiro-microvm")
+        os.makedirs(cfg_dir, exist_ok=True)
+        with open(os.path.join(cfg_dir, "config"), "w", encoding="utf-8") as f:
+            f.write("MICROVM_VERIFY_IMAGE_NAME=my-verify\n")
+        fake = VerifyFakeAws()
+        self._run(fake, verify=True)
+        self.assertIn("name=='my-verify'", self._image_query(fake))
+
+    def test_cli_parser_accepts_new_options(self):
+        args = main_mod.build_parser().parse_args(
+            ["run", "--verify", "--execution-role-arn", ROLE_A])
+        self.assertTrue(args.verify)
+        self.assertEqual(args.execution_role_arn, ROLE_A)
+        args = main_mod.build_parser().parse_args(["run"])
+        self.assertFalse(args.verify)
+        self.assertIsNone(args.execution_role_arn)
+
 
 
 class TestCli(unittest.TestCase):
