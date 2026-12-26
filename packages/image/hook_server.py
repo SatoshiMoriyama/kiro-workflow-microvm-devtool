@@ -1225,13 +1225,14 @@ def run_kiro_and_upload(prefix, request_id, prompt, repo_url=None,
             skipped.append(safe_name)
             log(f"artifact skipped (secret in filename): {safe_name}")
             continue
-        if contains_secret(full, secret_values):
-            skipped.append(name)
-            log(f"artifact skipped (secret detected): {name}")
-            continue
+        # 上限超過は put しないので、内容検査(全量読み込み)より先にスキップする。
         if name in over_limit:
             skipped.append(name)
             log(f"artifact skipped (screenshot limit exceeded): {name}")
+            continue
+        if contains_secret(full, secret_values):
+            skipped.append(name)
+            log(f"artifact skipped (secret detected): {name}")
             continue
         put_ok, detail = _s3_put_file(bucket, f"{prefix}{name}", full)
         if put_ok:
